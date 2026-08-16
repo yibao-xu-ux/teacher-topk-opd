@@ -175,9 +175,21 @@ def is_correct_minerva(solution_str: str, gt: str, gt_need_extract: bool = False
     Returns:
         Tuple of (is_correct, normalized_prediction)
     """
-    # Extract answer from solution
+    # Extract answer from solution.
+    # Priority 1: keep the original Minerva-style "Answer:" extraction.
+    # Priority 2: if no "Answer:" is present, fall back to the last \boxed{...}.
     match = re.findall(answer_pattern, solution_str)
-    extracted_answer = match[-1] if match else "[INVALID]"
+
+    if match:
+        extracted_answer = match[-1]
+    else:
+        boxed_answer = last_boxed_only_string(solution_str)
+        extracted_answer = (
+            remove_boxed(boxed_answer)
+            if boxed_answer is not None
+            else "[INVALID]"
+        )
+
     pred = normalize_final_answer(extracted_answer)
 
     # Process ground truth

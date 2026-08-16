@@ -520,6 +520,8 @@ class DataParallelPPOActor(BasePPOActor):
                     safe_rmpad_pos = rmpad_response_pos.clamp(min=0)
 
                     k = kl_topk_indices.shape[-1]
+
+                    # Student logits at Teacher top-k indices
                     rmpad_pos_expanded = safe_rmpad_pos.unsqueeze(-1).expand(-1, -1, k)
                     logits_k = logits_rmpad[rmpad_pos_expanded.reshape(-1), kl_topk_indices.reshape(-1)]
                     logits_k = logits_k.reshape(batch_size, response_length, k)
@@ -527,7 +529,17 @@ class DataParallelPPOActor(BasePPOActor):
                     logits_k = logits_k * valid_mask.unsqueeze(-1)
                     logsumexp = logsumexp * valid_mask
 
-                    kl_inputs = {"logits_k": logits_k, "topk_indices": kl_topk_indices, "logsumexp": logsumexp}
+                    # Diagnostics only:
+                    # Student's own top-k token ids at exactly the same rollout states.
+                    own_topk_indices_rmpad = logits_rmpad.topk(k, dim=-1).indices
+                    own_topk_indices = own_topk_indices_rmpad[safe_rmpad_pos]
+
+                    kl_inputs = {
+                        "logits_k": logits_k,
+                        "topk_indices": kl_topk_indices,
+                        "logsumexp": logsumexp,
+                        "own_topk_indices": own_topk_indices,
+                    }
                     full_entropy = pad_input(hidden_states=entropy_rmpad.unsqueeze(-1), indices=indices, batch=batch_size, seqlen=seqlen)
                     entropy = full_entropy.squeeze(-1)[:, -response_length - 1:-1]
                     full_log_probs = pad_input(hidden_states=log_probs.unsqueeze(-1), indices=indices, batch=batch_size, seqlen=seqlen)
@@ -595,7 +607,17 @@ class DataParallelPPOActor(BasePPOActor):
                     assert kl_topk_indices.shape[1] == response_length, \
                         f"kl_topk_indices response_length {kl_topk_indices.shape[1]} != expected {response_length}"
                     logits_k = logits.gather(-1, kl_topk_indices)
-                    kl_inputs = {"logits_k": logits_k, "topk_indices": kl_topk_indices, "logsumexp": logsumexp}
+
+                    # Diagnostics only: Student's own top-k at the same states.
+                    k = kl_topk_indices.shape[-1]
+                    own_topk_indices = logits.topk(k, dim=-1).indices
+
+                    kl_inputs = {
+                        "logits_k": logits_k,
+                        "topk_indices": kl_topk_indices,
+                        "logsumexp": logsumexp,
+                        "own_topk_indices": own_topk_indices,
+                    }
 
                 # Shape assertions for non-rmpad branch
                 batch_size_out = log_probs.shape[0]
@@ -1175,13 +1197,30 @@ class DataParallelPPOActor(BasePPOActor):
             kl_topk = self.config.get("kl_topk_tokens", None)
             kl_topk_source = self.config.get("kl_topk_source", "ref")
             if kl_loss_type in ("full_forward", "full_reverse"):
-                select_keys.extend(["ref_logits_k", "ref_logsumexp", "ref_topk_indices"])
+                select_keys.extend([
+                    "ref_logits_k",
+                    "ref_logsumexp",
+                    "ref_topk_indices",
+                    "ref_entropy",
+                ])
                 if kl_topk_source == "actor":
                     select_keys.append("actor_topk_indices")
                 if self.config.get("kl_use_tail_sampling", False):
                     select_keys.append("ref_log_prob")
             else:
                 select_keys.append("ref_log_prob")
+
+        # Diagnostics-only path for Original OPD.
+        # These tensors are read only for logging and never enter the loss.
+        log_opd_diagnostics = self.config.get("log_opd_diagnostics", False)
+        if log_opd_diagnostics and not self.config.use_kl_loss:
+            select_keys.extend([
+                "ref_logits_k",
+                "ref_logsumexp",
+                "ref_topk_indices",
+                "ref_entropy",
+            ])
+
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -1244,6 +1283,208 @@ class DataParallelPPOActor(BasePPOActor):
                     use_full_kl = (self.config.use_kl_loss and self.config.kl_loss_type in ("full_forward", "full_reverse"))
                     kl_topk = self.config.get('kl_topk_tokens', None) if use_full_kl else None
 
+                    # =========================================================
+                    # ORIGINAL OPD -- DIAGNOSTICS ONLY
+                    #
+                    # Important:
+                    #   * Original OPD loss / advantages are NOT changed.
+                    #   * algorithm.opd.topk remains False.
+                    #   * actor.use_kl_loss remains False.
+                    #   * This extra Student forward is under torch.no_grad().
+                    #
+                    # Teacher top-k information was produced together with the
+                    # normal sampled-token ref_log_prob by the ref worker.
+                    # =========================================================
+                    log_opd_diagnostics = self.config.get(
+                        "log_opd_diagnostics", False
+                    )
+
+                    if (
+                        log_opd_diagnostics
+                        and not self.config.use_kl_loss
+                        and "ref_topk_indices" in data
+                        and "ref_logits_k" in data
+                        and "ref_entropy" in data
+                    ):
+                        with torch.no_grad():
+                            diag_teacher_topk_indices = data["ref_topk_indices"]
+
+                            diag_entropy, _, diag_actor_kl_inputs = (
+                                self._forward_micro_batch_with_logits(
+                                    micro_batch=data,
+                                    temperature=temperature,
+                                    kl_topk_indices=diag_teacher_topk_indices,
+                                )
+                            )
+
+                            diag_actor_logits_k = diag_actor_kl_inputs["logits_k"]
+                            diag_student_topk_indices = diag_actor_kl_inputs[
+                                "own_topk_indices"
+                            ]
+
+                            teacher_topk_indices = diag_teacher_topk_indices
+                            student_topk_indices = diag_student_topk_indices
+                            k_diag = teacher_topk_indices.shape[-1]
+
+                            # -------------------------------------------------
+                            # 1. Overlap Ratio
+                            # -------------------------------------------------
+                            overlap_mask = (
+                                teacher_topk_indices.unsqueeze(-1)
+                                == student_topk_indices.unsqueeze(-2)
+                            ).any(dim=-1)
+
+                            overlap_count = overlap_mask.sum(dim=-1)
+                            valid_diag_mask = kl_mask.bool()
+
+                            if valid_diag_mask.any():
+                                overlap_ratio = (
+                                    overlap_count[
+                                        valid_diag_mask
+                                    ].float().mean()
+                                    / float(k_diag)
+                                )
+                            else:
+                                overlap_ratio = torch.tensor(
+                                    0.0,
+                                    device=diag_actor_logits_k.device,
+                                )
+
+                            # -------------------------------------------------
+                            # 2. Overlap-Token Advantage
+                            #
+                            # Same definition as the TopK OPD experiment.
+                            # -------------------------------------------------
+                            teacher_logits_on_teacher_topk = data[
+                                "ref_logits_k"
+                            ]
+                            student_logits_on_teacher_topk = (
+                                diag_actor_logits_k
+                            )
+
+                            neg_inf = torch.finfo(
+                                student_logits_on_teacher_topk.dtype
+                            ).min
+
+                            student_overlap_logits = (
+                                student_logits_on_teacher_topk.masked_fill(
+                                    ~overlap_mask, neg_inf
+                                )
+                            )
+                            teacher_overlap_logits = (
+                                teacher_logits_on_teacher_topk.masked_fill(
+                                    ~overlap_mask, neg_inf
+                                )
+                            )
+
+                            has_overlap = overlap_count > 0
+
+                            safe_student_logits = torch.where(
+                                has_overlap.unsqueeze(-1),
+                                student_overlap_logits,
+                                torch.zeros_like(student_overlap_logits),
+                            )
+                            safe_teacher_logits = torch.where(
+                                has_overlap.unsqueeze(-1),
+                                teacher_overlap_logits,
+                                torch.zeros_like(teacher_overlap_logits),
+                            )
+
+                            log_p_bar = torch.log_softmax(
+                                safe_student_logits.float(), dim=-1
+                            )
+                            log_q_bar = torch.log_softmax(
+                                safe_teacher_logits.float(), dim=-1
+                            )
+                            p_bar = log_p_bar.exp()
+
+                            token_adv = p_bar * (
+                                log_q_bar - log_p_bar
+                            )
+                            token_adv = (
+                                token_adv * overlap_mask.float()
+                            )
+
+                            overlap_adv_per_pos = (
+                                token_adv.sum(dim=-1)
+                                / overlap_count.clamp_min(1).float()
+                            )
+
+                            overlap_valid_mask = (
+                                valid_diag_mask & has_overlap
+                            )
+
+                            if overlap_valid_mask.any():
+                                overlap_token_advantage = (
+                                    overlap_adv_per_pos[
+                                        overlap_valid_mask
+                                    ].mean()
+                                )
+                            else:
+                                overlap_token_advantage = torch.tensor(
+                                    0.0,
+                                    device=diag_actor_logits_k.device,
+                                )
+
+                            # -------------------------------------------------
+                            # 3-5. Student entropy / Teacher entropy /
+                            #      absolute entropy gap
+                            # -------------------------------------------------
+                            ref_entropy = data["ref_entropy"]
+
+                            if valid_diag_mask.any():
+                                student_entropy_mean = (
+                                    diag_entropy[
+                                        valid_diag_mask
+                                    ].float().mean()
+                                )
+                                teacher_entropy_mean = (
+                                    ref_entropy[
+                                        valid_diag_mask
+                                    ].float().mean()
+                                )
+                                entropy_gap = (
+                                    (
+                                        ref_entropy.float()
+                                        - diag_entropy.float()
+                                    )
+                                    .abs()[valid_diag_mask]
+                                    .mean()
+                                )
+                            else:
+                                student_entropy_mean = torch.tensor(
+                                    0.0,
+                                    device=diag_actor_logits_k.device,
+                                )
+                                teacher_entropy_mean = torch.tensor(
+                                    0.0,
+                                    device=diag_actor_logits_k.device,
+                                )
+                                entropy_gap = torch.tensor(
+                                    0.0,
+                                    device=diag_actor_logits_k.device,
+                                )
+
+                            metrics[
+                                "distillation/overlap_ratio"
+                            ] = overlap_ratio.detach().item()
+
+                            metrics[
+                                "distillation/overlap_token_advantage"
+                            ] = overlap_token_advantage.detach().item()
+
+                            metrics[
+                                "distillation/student_entropy"
+                            ] = student_entropy_mean.detach().item()
+
+                            metrics[
+                                "distillation/teacher_entropy"
+                            ] = teacher_entropy_mean.detach().item()
+
+                            metrics[
+                                "distillation/entropy_gap"
+                            ] = entropy_gap.detach().item()
+
                     # all return: (bsz, response_length)
                     calculate_entropy = False
                     if entropy_coeff != 0:
@@ -1261,6 +1502,172 @@ class DataParallelPPOActor(BasePPOActor):
                         )
                         actor_logits_k = actor_kl_inputs["logits_k"]
                         actor_logsumexp = actor_kl_inputs["logsumexp"]
+
+                        # =====================================================
+                        # OPD dynamic diagnostics from "Rethinking OPD"
+                        #
+                        # Teacher top-k ids: data["ref_topk_indices"]
+                        # Student own top-k: actor_kl_inputs["own_topk_indices"]
+                        #
+                        # These metrics DO NOT participate in backward.
+                        # =====================================================
+                        if (
+                            kl_topk_source == "ref"
+                            and "own_topk_indices" in actor_kl_inputs
+                            and "ref_topk_indices" in data
+                        ):
+                            with torch.no_grad():
+                                teacher_topk_indices = data["ref_topk_indices"]
+                                student_topk_indices = actor_kl_inputs["own_topk_indices"]
+
+                                k_diag = teacher_topk_indices.shape[-1]
+
+                                # -------------------------------------------------
+                                # 1. Overlap Ratio
+                                # For every Teacher top-k token, check whether it
+                                # also appears in Student's top-k.
+                                # -------------------------------------------------
+                                overlap_mask = (
+                                    teacher_topk_indices.unsqueeze(-1)
+                                    == student_topk_indices.unsqueeze(-2)
+                                ).any(dim=-1)
+
+                                overlap_count = overlap_mask.sum(dim=-1)
+                                valid_diag_mask = kl_mask.bool()
+
+                                if valid_diag_mask.any():
+                                    overlap_ratio = (
+                                        overlap_count[valid_diag_mask].float().mean()
+                                        / float(k_diag)
+                                    )
+                                else:
+                                    overlap_ratio = torch.tensor(
+                                        0.0, device=actor_logits_k.device
+                                    )
+
+                                # -------------------------------------------------
+                                # 2. Overlap-Token Advantage
+                                #
+                                # Restrict BOTH Student and Teacher distributions
+                                # to their overlapping top-k tokens, renormalize,
+                                # then compute:
+                                #
+                                # p_bar * (log q_bar - log p_bar)
+                                #
+                                # averaged over overlap tokens and rollout states.
+                                # -------------------------------------------------
+                                teacher_logits_on_teacher_topk = data["ref_logits_k"]
+                                student_logits_on_teacher_topk = actor_logits_k
+
+                                neg_inf = torch.finfo(
+                                    student_logits_on_teacher_topk.dtype
+                                ).min
+
+                                student_overlap_logits = (
+                                    student_logits_on_teacher_topk.masked_fill(
+                                        ~overlap_mask, neg_inf
+                                    )
+                                )
+                                teacher_overlap_logits = (
+                                    teacher_logits_on_teacher_topk.masked_fill(
+                                        ~overlap_mask, neg_inf
+                                    )
+                                )
+
+                                has_overlap = overlap_count > 0
+
+                                # Avoid all -inf rows when there is zero overlap.
+                                safe_student_logits = torch.where(
+                                    has_overlap.unsqueeze(-1),
+                                    student_overlap_logits,
+                                    torch.zeros_like(student_overlap_logits),
+                                )
+                                safe_teacher_logits = torch.where(
+                                    has_overlap.unsqueeze(-1),
+                                    teacher_overlap_logits,
+                                    torch.zeros_like(teacher_overlap_logits),
+                                )
+
+                                log_p_bar = torch.log_softmax(
+                                    safe_student_logits.float(), dim=-1
+                                )
+                                log_q_bar = torch.log_softmax(
+                                    safe_teacher_logits.float(), dim=-1
+                                )
+                                p_bar = log_p_bar.exp()
+
+                                token_adv = p_bar * (log_q_bar - log_p_bar)
+                                token_adv = token_adv * overlap_mask.float()
+
+                                overlap_adv_per_pos = (
+                                    token_adv.sum(dim=-1)
+                                    / overlap_count.clamp_min(1).float()
+                                )
+
+                                overlap_valid_mask = (
+                                    valid_diag_mask & has_overlap
+                                )
+
+                                if overlap_valid_mask.any():
+                                    overlap_token_advantage = (
+                                        overlap_adv_per_pos[
+                                            overlap_valid_mask
+                                        ].mean()
+                                    )
+                                else:
+                                    overlap_token_advantage = torch.tensor(
+                                        0.0, device=actor_logits_k.device
+                                    )
+
+                                # -------------------------------------------------
+                                # 3. Entropy Gap
+                                # H_teacher and H_student on same Student rollout
+                                # positions.
+                                # -------------------------------------------------
+                                ref_entropy = data["ref_entropy"]
+
+                                if valid_diag_mask.any():
+                                    student_entropy_mean = (
+                                        entropy[valid_diag_mask].float().mean()
+                                    )
+                                    teacher_entropy_mean = (
+                                        ref_entropy[valid_diag_mask].float().mean()
+                                    )
+                                    entropy_gap = (
+                                        (
+                                            ref_entropy.float()
+                                            - entropy.float()
+                                        )
+                                        .abs()[valid_diag_mask]
+                                        .mean()
+                                    )
+                                else:
+                                    student_entropy_mean = torch.tensor(
+                                        0.0, device=actor_logits_k.device
+                                    )
+                                    teacher_entropy_mean = torch.tensor(
+                                        0.0, device=actor_logits_k.device
+                                    )
+                                    entropy_gap = torch.tensor(
+                                        0.0, device=actor_logits_k.device
+                                    )
+
+                                metrics["distillation/overlap_ratio"] = (
+                                    overlap_ratio.detach().item()
+                                )
+                                metrics[
+                                    "distillation/overlap_token_advantage"
+                                ] = overlap_token_advantage.detach().item()
+
+                                metrics["distillation/student_entropy"] = (
+                                    student_entropy_mean.detach().item()
+                                )
+                                metrics["distillation/teacher_entropy"] = (
+                                    teacher_entropy_mean.detach().item()
+                                )
+                                metrics["distillation/entropy_gap"] = (
+                                    entropy_gap.detach().item()
+                                )
                     elif use_full_kl:
                         raise NotImplementedError("Full KL without top-k is not implemented yet due to memory constraints. Please set kl_topk_tokens > 0.")
                     else:

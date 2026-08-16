@@ -840,11 +840,14 @@ class ActorRolloutRefWorker(Worker):
 
         with self.ulysses_sharding_manager:
             data = self.ulysses_sharding_manager.preprocess_data(data)
-            ref_log_prob, _, ref_kl_inputs = self.ref_policy.compute_log_prob_with_logits(data=data, kl_topk_k=kl_topk_k)
+            ref_log_prob, ref_entropy, ref_kl_inputs = self.ref_policy.compute_log_prob_with_logits(
+                data=data, kl_topk_k=kl_topk_k
+            )
             output_tensors = {
                 "ref_log_prob": ref_log_prob,
                 "ref_logits_k": ref_kl_inputs["logits_k"],
                 "ref_logsumexp": ref_kl_inputs["logsumexp"],
+                "ref_entropy": ref_entropy,
             }
             if ref_kl_inputs["topk_indices"] is not None:
                 output_tensors["ref_topk_indices"] = ref_kl_inputs["topk_indices"]

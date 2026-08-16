@@ -1476,10 +1476,29 @@ class RayPPOTrainer:
                                     else:
                                         ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob_with_topk(batch)
                                 else:
-                                    if not self.ref_in_actor:
-                                        ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
+                                    # Original OPD normally only needs sampled-token ref_log_prob.
+                                    #
+                                    # When diagnostics are enabled, use the logits-returning
+                                    # teacher forward instead. It STILL returns the exact
+                                    # ref_log_prob required by Original OPD, while additionally
+                                    # returning ref_topk_indices / ref_logits_k / ref_entropy
+                                    # for diagnostics only.
+                                    log_opd_diagnostics = self.config.actor_rollout_ref.actor.get(
+                                        "log_opd_diagnostics", False
+                                    )
+
+                                    if log_opd_diagnostics:
+                                        batch.meta_info["kl_topk_k"] = kl_topk_k
+                                        if not self.ref_in_actor:
+                                            ref_log_prob = self.ref_policy_wg.compute_ref_log_prob_with_logits(batch)
+                                        else:
+                                            ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob_with_logits(batch)
                                     else:
-                                        ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
+                                        if not self.ref_in_actor:
+                                            ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
+                                        else:
+                                            ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
+
                             batch = batch.union(ref_log_prob)
                         
                         # Compute student's log probs for teacher's top-k indices if using OPD topk

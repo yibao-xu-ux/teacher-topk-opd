@@ -148,3 +148,6 @@ analyze/
 infer.py
 requirements.txt
 scripts/model_merge.sh
+# local backup files
+*.bak_*
+*.backup_*
