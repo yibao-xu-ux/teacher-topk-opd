@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+
+# checkpoints / models
+ckpts/
+checkpoints/
+models/
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+
+# datasets
+*.parquet
+
+# experiment outputs
+wandb/
+logs/
+outputs/
+*.log
+*.out
+
+# local files
+.env
+.vscode/
+.idea/
+.DS_Store
