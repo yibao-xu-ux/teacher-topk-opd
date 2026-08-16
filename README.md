@@ -590,3 +590,37 @@ OPD 的关键问题可能不仅是：
 - W&B 本地缓存
 - Ray 日志
 - 其他大型训练产物
+
+---
+
+## 18. 实验环境
+
+本项目正式实验使用的主要软件环境如下：
+
+| Component | Version |
+|---|---|
+| Python | 3.10.20 |
+| PyTorch | 2.6.0+cu124 |
+| Transformers | 4.57.3 |
+| vLLM | 0.8.5 |
+| Ray | 2.46.0 |
+| Hydra Core | 1.3.5 |
+| OmegaConf | 2.3.1 |
+| pandas | 2.3.3 |
+| PyArrow | 25.0.0 |
+| W&B | 0.24.0 |
+| FlashAttention | 2.7.0.post2 |
+
+正式对照实验硬件：
+
+    2 × NVIDIA A100-SXM4-40GB
+
+本项目所基于的上游 revisiting_opd 代码版本：
+
+    10369595e886ebdd5c703b37801b4f71226b4885
+
+核心 Python 依赖见：
+
+    requirements.txt
+
+需要注意，CUDA、NVIDIA Driver、NCCL 等系统级依赖未写入 requirements.txt。

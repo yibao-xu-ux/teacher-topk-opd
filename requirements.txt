@@ -1,0 +1,13 @@
+# Core training dependencies used in the experiments
+# Python: 3.10.20
+
+torch==2.6.0
+transformers==4.57.3
+vllm==0.8.5
+ray==2.46.0
+hydra-core==1.3.5
+omegaconf==2.3.1
+pandas==2.3.3
+pyarrow==25.0.0
+wandb==0.24.0
+flash-attn==2.7.0.post2
