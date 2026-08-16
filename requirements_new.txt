@@ -274,7 +274,7 @@ stable_baselines3==2.6.0
 starlette==0.50.0
 striprtf==0.0.26
 sympy==1.13.1
-TatSu==5.8.3
+TatSu==5.15.1
 tenacity==9.1.2
 tensorboard==2.20.0
 tensorboard-data-server==0.7.2
